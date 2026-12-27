@@ -1,0 +1,414 @@
+#!/usr/bin/env bash
+# Offload runs commands in isolated work trees on remote hosts.
+#
+# Usage:
+#   offload --label LABEL --owner OWNER --session ID [options] -- COMMAND [ARG...]
+#   offload --status [--local | --ssh | --secondary]
+#   offload --prune [--remote] [--dry-run] [--ssh | --secondary]
+#
+# The primary pool uses SSH into Windows, then WSL (OFFLOAD_HOST).
+# --ssh selects a POSIX SSH host (OFFLOAD_SSH_HOST).
+# --secondary selects a second Windows/WSL host (OFFLOAD_SECONDARY_HOST).
+# --local runs in the current directory under the local pool lock.
+# --exclusive takes the pool barrier on the primary or local pool.
+# --install COMMAND overrides lockfile-based dependency installation.
+# --keep pins local evidence against automated pruning.
+# --script FILE ships a script and passes the job arguments to it.
+#
+# Example:
+#   offload --label tests --owner maintainer --session work-123 -- python3 -m unittest
+#
+# Remote jobs receive a filtered snapshot and keep evidence under ~/offload/runs.
+# Local evidence is written to ~/.local/state/offload by default.
+set -euo pipefail
+
+HOST="${OFFLOAD_HOST:-offload-primary}"
+SSH=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10)
+INSTALL="${OFFLOAD_INSTALL-__auto__}"
+LOCAL=0
+EXCLUSIVE=0
+LABEL=""
+OWNER=""
+SESSION_ID=""
+STATUS=0
+PRUNE=0
+REMOTE=0
+DRY_RUN=0
+JOB_SCRIPT=""
+USE_SSH=0
+SECONDARY=0
+PIN="${OFFLOAD_PIN:-0}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --status) STATUS=1; shift ;;
+    --prune) PRUNE=1; shift ;;
+    --remote) REMOTE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --label) [ $# -ge 2 ] || exit 2; LABEL="$2"; shift 2 ;;
+    --owner) [ $# -ge 2 ] || exit 2; OWNER="$2"; shift 2 ;;
+    --session) [ $# -ge 2 ] || exit 2; SESSION_ID="$2"; shift 2 ;;
+    --install) [ $# -ge 2 ] || exit 2; INSTALL="$2"; shift 2 ;;
+    --local) LOCAL=1; shift ;;
+    --ssh) USE_SSH=1; shift ;;
+    --secondary) SECONDARY=1; shift ;;
+    --exclusive) EXCLUSIVE=1; shift ;;
+    --keep) PIN=1; shift ;;
+    --script) [ $# -ge 2 ] || exit 2; JOB_SCRIPT="$2"; shift 2 ;;
+    --no-lock) echo "offload: --no-lock is disabled for shared heavy jobs" >&2; exit 2 ;;
+    --) shift; break ;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    *) break ;;
+  esac
+done
+# A pause file can apply to selected repositories, one name per line.
+# An empty file pauses every submission. Status and pruning remain available.
+OFF_FILE="${OFFLOAD_PAUSE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/offload/paused}"
+if [ "$STATUS" = 0 ] && [ "$PRUNE" = 0 ] && [ -e "$OFF_FILE" ] && [ "${OFFLOAD_RESUME_OVERRIDE:-}" != 1 ]; then
+  OFF_REPO="$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$PWD/.git")")")"
+  if ! grep -q '[^[:space:]]' "$OFF_FILE" || grep -qxF -- "$OFF_REPO" "$OFF_FILE"; then
+    echo "offload: submissions are paused" >&2; exit 2
+  fi
+fi
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# The primary and secondary pools use Windows SSH with WSL. The SSH pool uses a POSIX shell.
+[ "$USE_SSH" = 0 ] || [ "$SECONDARY" = 0 ] || { echo "offload: --ssh and --secondary are different pools; pick one" >&2; exit 2; }
+SSH_POOL_LOCK=/tmp/offload-ssh.lock
+if [ "$USE_SSH" = 1 ]; then
+  [ "$LOCAL" = 0 ] || { echo "offload: --ssh and --local are different pools; pick one" >&2; exit 2; }
+  [ "$EXCLUSIVE" = 0 ] || { echo "offload: --exclusive is unavailable with --ssh" >&2; exit 2; }
+  HOST="${OFFLOAD_SSH_HOST:-offload-ssh}"; TRANSPORT=ssh; REMOTE_SHELL='bash -s'; RSYNC_PATH=()
+  POOL_LOCK="$SSH_POOL_LOCK"; HOST_DISK="SSH pool disk"; FREE_PATH='~'
+  MIN_FREE_KEY=OFFLOAD_SSH_MIN_FREE_GB; MIN_FREE_GB="${OFFLOAD_SSH_MIN_FREE_GB:-5}"
+  REMOTE_KEEP_GB="${OFFLOAD_SSH_REMOTE_KEEP_GB:-1}"
+  OFFLOAD_SSH_NICE="${OFFLOAD_SSH_NICE:-10}"
+  case "$OFFLOAD_SSH_NICE" in ''|*[!0-9]*) echo "offload: OFFLOAD_SSH_NICE=$OFFLOAD_SSH_NICE is not 0-20" >&2; exit 2 ;; esac
+  [ "$OFFLOAD_SSH_NICE" -le 20 ] || { echo "offload: OFFLOAD_SSH_NICE=$OFFLOAD_SSH_NICE is not 0-20" >&2; exit 2; }
+elif [ "$SECONDARY" = 1 ]; then
+  [ "$LOCAL" = 0 ] || { echo "offload: --secondary and --local are different pools; pick one" >&2; exit 2; }
+  [ "$EXCLUSIVE" = 0 ] || { echo "offload: --exclusive is unavailable with --secondary" >&2; exit 2; }
+  HOST="${OFFLOAD_SECONDARY_HOST:-offload-secondary}"; TRANSPORT=wsl; REMOTE_SHELL='wsl.exe -e bash -s'; RSYNC_PATH=(--rsync-path='wsl.exe rsync')
+  POOL_LOCK=/tmp/offload-secondary.lock; HOST_DISK="Secondary Windows C:"; FREE_PATH='/mnt/c'
+  MIN_FREE_KEY=OFFLOAD_SECONDARY_MIN_FREE_GB; MIN_FREE_GB="${OFFLOAD_SECONDARY_MIN_FREE_GB:-40}"
+  REMOTE_KEEP_GB="${OFFLOAD_SECONDARY_REMOTE_KEEP_GB:-20}"
+else
+  TRANSPORT=wsl; REMOTE_SHELL='wsl.exe -e bash -s'; RSYNC_PATH=(--rsync-path='wsl.exe rsync')
+  POOL_LOCK=/tmp/offload.lock; HOST_DISK="Primary Windows C:"; FREE_PATH='/mnt/c'
+  MIN_FREE_KEY=OFFLOAD_MIN_FREE_GB; MIN_FREE_GB="${OFFLOAD_MIN_FREE_GB:-50}"
+  REMOTE_KEEP_GB="${OFFLOAD_REMOTE_KEEP_GB:-}"
+fi
+RUN_HOME="${OFFLOAD_HOME:-$HOME/.local/state/offload}"
+# Local evidence retention: terminal, unpinned (.keep) job dirs older than
+# OFFLOAD_KEEP_DAYS (3) or beyond OFFLOAD_KEEP_GB (20, oldest first); each
+# leaves a line in pruned.jsonl. A prune failure never changes a job's exit.
+prune_local() { python3 "$SCRIPT_DIR/offload-evidence.py" prune --home "$RUN_HOME" "$@"; }
+remote_shell() { "${SSH[@]}" "$HOST" "$REMOTE_SHELL"; }
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+if [ "$USE_SSH" = 1 ]; then   # macOS has no getent
+  remote_home() { echo 'python3 -c "import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)"' | remote_shell | tr -d '\r\0'; }
+else
+  remote_home() { echo 'getent passwd "$(id -un)" | cut -d: -f6' | remote_shell | tr -d '\r\0'; }
+fi
+# Remote homes enter both SSH shell commands and rsync remote arguments.
+valid_remote_home() {
+  case "$1" in
+    /|*[!A-Za-z0-9/._-]*|*//*|*/./*|*/../*|*/.|*/..) return 1 ;;
+    /*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# Remote retention uses ~/offload/runs, with the evidence helper supplied on stdin.
+# to python3 (no run dir needed). $1 remote home, $2 pool lock, rest = prune-remote flags.
+prune_remote() {
+  local home="$1" lock="$2" a args=""; shift 2
+  for a in "$@"; do args="$args $(q "$a")"; done
+  { echo "python3 - prune-remote --runs $(q "$home/offload/runs") --days $(q "${OFFLOAD_KEEP_DAYS:-}") --gb $(q "$REMOTE_KEEP_GB") --lock $(q "$lock")$args <<'OFFLOAD_EVIDENCE_PY'"
+    cat "$SCRIPT_DIR/offload-evidence.py"; echo 'OFFLOAD_EVIDENCE_PY'; } | remote_shell
+}
+# WSL pools check Windows C: through /mnt/c; the POSIX pool checks the home filesystem.
+# The recovery helper uses the same SSH alias grammar.
+if [ "$LOCAL" = 0 ] && { [ "$PRUNE" = 0 ] || [ "$REMOTE" = 1 ]; }; then
+  if [[ ! "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "offload: use a plain SSH host alias" >&2; exit 2
+  fi
+fi
+case "$MIN_FREE_GB" in ''|.|*[!0-9.]*|*.*.*) echo "offload: $MIN_FREE_KEY=$MIN_FREE_GB is not a non-negative number" >&2; exit 2 ;; esac
+free_bytes() { echo "python3 -c \"import os; s = os.statvfs(os.path.expanduser('$FREE_PATH')); print(s.f_bavail * s.f_frsize)\"" | remote_shell | tr -d '\r\0'; }
+enough() { awk -v f="$1" -v m="$MIN_FREE_GB" 'BEGIN { exit !(m == 0 || (f ~ /^[0-9]+$/ && f >= m * 1073741824)) }'; }
+gib() { awk -v f="$1" 'BEGIN { if (f ~ /^[0-9]+$/) printf "%.1f GiB", f / 1073741824; else printf "unreadable" }'; }
+if [ "$PRUNE" = 1 ]; then
+  [ $# -eq 0 ] && [ "$STATUS" = 0 ] || { echo "offload: --prune takes no job command or other mode" >&2; exit 2; }
+  DRY=(); [ "$DRY_RUN" = 0 ] || DRY=(--dry-run)
+  if [ "$REMOTE" = 1 ]; then
+    HOME_R="$(remote_home)" || { echo "offload: remote unavailable" >&2; exit 2; }
+    valid_remote_home "$HOME_R" || { echo "offload: invalid remote home" >&2; exit 2; }
+    prune_remote "$HOME_R" "$POOL_LOCK" --force ${DRY[@]+"${DRY[@]}"}; exit $?
+  fi
+  prune_local ${DRY[@]+"${DRY[@]}"}; exit $?
+fi
+[ "$REMOTE" = 0 ] && [ "$DRY_RUN" = 0 ] || { echo "offload: --remote/--dry-run go with --prune" >&2; exit 2; }
+if [ "$STATUS" = 1 ]; then
+  [ $# -eq 0 ] || { echo "offload: --status does not accept a job command" >&2; exit 2; }
+  STATUS_SCRIPT="$(cd "$(dirname "$0")" && pwd)/offload-status.py"
+  if [ "$LOCAL" = 1 ]; then
+    python3 "$STATUS_SCRIPT" --local
+  elif [ "$USE_SSH" = 1 ]; then
+    "${SSH[@]}" "$HOST" "python3 - --ssh --min-free-gb $MIN_FREE_GB" < "$STATUS_SCRIPT"
+  elif [ "$SECONDARY" = 1 ]; then
+    "${SSH[@]}" "$HOST" "wsl.exe -e python3 - --secondary --min-free-gb $MIN_FREE_GB" < "$STATUS_SCRIPT"
+  else
+    "${SSH[@]}" "$HOST" "wsl.exe -e python3 - --min-free-gb $MIN_FREE_GB" < "$STATUS_SCRIPT"
+  fi
+  exit $?
+fi
+# Upload options affect remote snapshots only.
+OFFLOAD_INTERNAL_STUB_JSON=""; OFFLOAD_INTERNAL_BASE_JSON=""; BASE_MODE=""
+if [ "$LOCAL" != 1 ]; then
+  case "${OFFLOAD_BASE:-}" in
+    ''|0) ;;
+    1) BASE_MODE=1 ;;
+    *) echo "offload: OFFLOAD_BASE accepts 1 (enabled) or 0 (disabled)" >&2; exit 2 ;;
+  esac
+  # Base reuse is supported on the WSL pools.
+  if [ "$USE_SSH" = 1 ] && [ -n "$BASE_MODE" ]; then
+    echo "offload: OFFLOAD_BASE is ignored with --ssh; uploading a plain snapshot" >&2; BASE_MODE=""
+  fi
+elif [ -n "${OFFLOAD_STUB:-}" ] || { [ -n "${OFFLOAD_BASE:-}" ] && [ "$OFFLOAD_BASE" != 0 ]; }; then
+  echo "offload: upload options are ignored with --local; running the original tree" >&2
+fi
+[ $# -gt 0 ] || [ -n "$JOB_SCRIPT" ] || { echo "offload: provide a command after -- or use --script FILE" >&2; exit 2; }
+
+# Reject before snapshot, SSH, evidence directory or lock admission.
+python3 - "$LABEL" "$OWNER" "$SESSION_ID" <<'PYIDENTITY'
+import sys
+names = ('--label', '--owner', '--session')
+missing = [name for name, value in zip(names, sys.argv[1:])
+           if not value.strip() or value.strip().lower() in ('unknown', 'none', 'null') or any(ord(c) < 32 for c in value)]
+if missing:
+    print('offload: required nonempty identity: ' + ', '.join(missing), file=sys.stderr)
+    sys.exit(2)
+PYIDENTITY
+
+# Linux refuses one argv string over 128 KiB (MAX_ARG_STRLEN) with Errno 7 at the
+# job's exec, after the upload and the slot wait.
+# Refuse here instead and point at --script, which ships the text as a file.
+if [ -n "$JOB_SCRIPT" ]; then
+  [ -f "$JOB_SCRIPT" ] || { echo "offload: --script $JOB_SCRIPT is not a file" >&2; exit 2; }
+fi
+python3 - "$@" <<'PYARGLEN' || exit 2
+import sys
+big = [(i, len(a.encode())) for i, a in enumerate(sys.argv[1:]) if len(a.encode()) > 120000]
+total = sum(len(a.encode()) + 1 for a in sys.argv[1:])
+if big or total > 1000000:
+    where = ', '.join(f'arg {i} = {n} bytes' for i, n in big) or f'{total} bytes in all'
+    print(f'offload: command too long for exec ({where}); put it in a file and pass --script FILE', file=sys.stderr)
+    sys.exit(2)
+PYARGLEN
+
+ROOT="$(pwd)"
+GIT_COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || GIT_COMMON=""
+REPO="$(basename "$(dirname "${GIT_COMMON:-$ROOT/.git}")")"
+SLOT="$(printf '%s-%s' "$REPO" "$(basename "$ROOT")" | tr -c 'A-Za-z0-9._-' '_')"
+
+if [ "$INSTALL" = "__auto__" ]; then
+  if   [ -f "$ROOT/bun.lock" ] || [ -f "$ROOT/bun.lockb" ]; then INSTALL="bun install --frozen-lockfile"
+  elif [ -f "$ROOT/pnpm-lock.yaml" ]; then INSTALL="pnpm install --frozen-lockfile"
+  elif [ -f "$ROOT/package-lock.json" ]; then INSTALL="npm ci"
+  elif [ -f "$ROOT/yarn.lock" ]; then INSTALL="yarn install --frozen-lockfile"
+  else INSTALL=""; fi
+fi
+
+RUN_ID="$(date -u '+%Y%m%dT%H%M%SZ')-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+OUT="$RUN_HOME/$RUN_ID"
+mkdir -p "$OUT"
+# Pinned from creation, so no later prune (this one's or a neighbour's) wins the race.
+[ "$PIN" != 1 ] || : > "$OUT/.keep"
+if [ "$LOCAL" != 1 ]; then
+  # Only receipts/pending entries created by this protocol; never scan old remote runs.
+  # A recovery whose remote run is gone or can never be sealed ends as `lost` after
+  # one separate remote check, so dead entries stop taking these two slots.
+  python3 "$SCRIPT_DIR/offload-evidence.py" retry --home "$RUN_HOME" --host "$HOST" --limit 2 >&2 || true
+fi
+SOURCE_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+MACHINE="$(hostname)"
+# sourceCommit identifies HEAD; sourceTree and sourceDirty describe the input tree:
+# the git tree of the uploaded snapshot (remote) or of the unignored live tree (local).
+source_tree() { SOURCE_JSON="$(python3 "$SCRIPT_DIR/offload-evidence.py" source-tree --repo "$ROOT" --commit "$SOURCE_SHA" "$@")" || SOURCE_JSON='{}'; }
+export OUT ROOT INSTALL RUN_ID SOURCE_SHA LOCAL EXCLUSIVE LABEL OWNER SESSION_ID REPO MACHINE
+if [ "$LOCAL" = 1 ]; then
+  source_tree --tree "$ROOT" --live
+  JOB_ROOT="$ROOT"
+  JOB_OUT="$OUT"
+  JOB_LOCK="/tmp/offload-local-$(id -u).lock"
+else
+  HOME_R="$(remote_home)" || {
+    echo "offload: remote unavailable; use --local explicitly if appropriate" >&2
+    prune_local --keep-id "$RUN_ID" || echo "offload: prune failed; job result unchanged" >&2
+    exit 2;
+  }
+  valid_remote_home "$HOME_R" || { echo "offload: invalid remote home" >&2; exit 2; }
+  if [ -n "$BASE_MODE" ]; then
+    { echo "python3 - base-prune --cache $(q "$HOME_R/offload/bases/v2") --days=$(q "${OFFLOAD_KEEP_DAYS:-}") --lock=$(q "$POOL_LOCK") <<'OFFLOAD_EVIDENCE_PY'"
+      cat "$SCRIPT_DIR/offload-evidence.py"; echo 'OFFLOAD_EVIDENCE_PY'; } | remote_shell ||
+      echo "offload: base cache pruning failed; cache retained" >&2
+  fi
+  # Refuse before the upload adds to the disk; one forced prune gets a chance first.
+  # (enough 0 is true only when the guard is off — then no extra round trip.)
+  enough 0 || { FREE="$(free_bytes)" || FREE=""; }
+  if ! enough 0 && ! enough "$FREE"; then
+    echo "offload: $HOST_DISK free $(gib "$FREE") is below $MIN_FREE_KEY=$MIN_FREE_GB GiB; pruning finished runs on the selected host first" >&2
+    prune_remote "$HOME_R" "$POOL_LOCK" --force || true
+    FREE="$(free_bytes)" || FREE=""
+    enough "$FREE" || {
+      echo "offload: job not admitted — $HOST_DISK free $(gib "$FREE") is still below $MIN_FREE_KEY=$MIN_FREE_GB GiB" >&2
+      rmdir "$OUT" 2>/dev/null || true
+      exit 2
+    }
+  fi
+  DIR="$HOME_R/offload/runs/$RUN_ID"
+  SNAP_TMP="$(mktemp -d "${TMPDIR:-/tmp}/offload-input.XXXXXXXX")"
+  trap 'rm -rf "$SNAP_TMP"' EXIT
+  SNAP="$SNAP_TMP/snap"
+  EXCL=(--exclude=.git --exclude=node_modules --exclude=/.claude/worktrees)
+  for e in ${OFFLOAD_EXCLUDE:-}; do EXCL+=("--exclude=$e"); done
+  # Freeze the upload locally; concurrent calls never write the same remote tree.
+  if [ "$(git -C "$ROOT" rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+    # In git, the upload is exactly the files Git sees: tracked + untracked-unignored,
+    # every ignore source git reads (.gitignore, info/exclude, core.excludesFile). Tracked
+    # files deleted or not checked out are skipped. A submodule is listed as its directory
+    # only, so it arrives empty (contents are not uploaded).
+    python3 "$SCRIPT_DIR/offload-evidence.py" snapshot-git --repo "$ROOT" --tree "$SNAP" "${EXCL[@]}" || {
+      echo "offload: Git snapshot failed; nothing uploaded" >&2; exit 2; }
+  else
+    rsync -a --filter=':- .gitignore' "${EXCL[@]}" "$ROOT/" "$SNAP/"
+  fi
+  if [ -n "${OFFLOAD_STUB:-}" ]; then
+    STUB_ARGS=(--tree "$SNAP" "--patterns=$OFFLOAD_STUB")
+    [ -z "${OFFLOAD_STUB_EXT:-}" ] || STUB_ARGS+=("--extensions=$OFFLOAD_STUB_EXT")
+    OFFLOAD_INTERNAL_STUB_JSON="$(python3 "$SCRIPT_DIR/offload-evidence.py" stub "${STUB_ARGS[@]}")" || {
+      echo "offload: OFFLOAD_STUB failed; nothing uploaded" >&2; exit 2;
+    }
+    python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print("offload: OFFLOAD_STUB stubbed {files} files ({bytes} bytes); kept {keptText} text-like, {keptOtherExtension} other-extension and {keptUnrecognized} unrecognized matches".format(**s), file=sys.stderr)' "$OFFLOAD_INTERNAL_STUB_JSON"
+  fi
+  source_tree --tree "$SNAP"
+  if [ -n "$BASE_MODE" ]; then
+    # The Windows SSH command invokes the receiver directly. Give it only safe
+    # path/identity tokens; the receiver supplies --link-dest to its local rsync.
+    case "$DIR" in *[!A-Za-z0-9/._-]*) echo "offload: OFFLOAD_BASE requires an rsync-safe remote home path" >&2; exit 2 ;; esac
+    BASE_KEY="$(python3 - "$MACHINE" "$GIT_COMMON" "$ROOT" <<'PYKEY'
+import hashlib, os, sys
+machine, common, root = sys.argv[1:]
+identity = ('git', os.path.realpath(common)) if common else ('directory', os.path.realpath(root))
+print(hashlib.sha256(b'\0'.join(os.fsencode(v) for v in (machine, *identity))).hexdigest())
+PYKEY
+)"
+    echo "mkdir -p $(q "$DIR/evidence")" | remote_shell
+    rsync -az -e "${SSH[*]}" --rsync-path='wsl.exe rsync' "$SCRIPT_DIR/offload-evidence.py" "$HOST:$DIR/"
+    LC_ALL=C rsync -azc --stats -e "${SSH[*]}" \
+      --rsync-path="wsl.exe -e python3 $DIR/offload-evidence.py base-receive --key $BASE_KEY --" \
+      "$SNAP/" "$HOST:$DIR/" > "$SNAP_TMP/upload.stats" || {
+        echo "offload: OFFLOAD_BASE upload or private work copy failed; job not run" >&2; exit 2;
+      }
+    echo "cat $(q "$DIR/base-upload.json")" | remote_shell | tr -d '\r\0' > "$SNAP_TMP/base.json"
+    OFFLOAD_INTERNAL_BASE_JSON="$(python3 - "$SNAP_TMP/base.json" "$SNAP_TMP/upload.stats" "$SNAP" "$BASE_KEY" <<'PYBASE'
+import json, os, re, sys
+from pathlib import Path
+receipt = json.loads(Path(sys.argv[1]).read_text())
+if receipt.get('key') != sys.argv[4] or receipt.get('mode') != 'copy':
+    raise ValueError('OFFLOAD_BASE returned an unexpected upload receipt')
+stats = Path(sys.argv[2]).read_text()
+sent = re.search(r'^sent ([0-9,]+) bytes', stats, re.M)
+receipt['sentBytes'] = int(sent.group(1).replace(',', '')) if sent else None
+receipt['snapshotBytes'] = sum(p.lstat().st_size for base, dirs, files in os.walk(sys.argv[3])
+                               for p in (Path(base, name) for name in dirs + files)
+                               if p.is_symlink() or p.is_file())
+print(json.dumps(receipt))
+print('offload: OFFLOAD_BASE=1 sent %s of %d bytes in %.3fs (previous base %s)' %
+      (receipt['sentBytes'] if sent else 'unknown bytes', receipt['snapshotBytes'],
+       receipt['uploadSeconds'], receipt['previous'] or 'none'), file=sys.stderr)
+PYBASE
+)"
+  else
+    echo "mkdir -p $(q "$DIR/work") $(q "$DIR/evidence")" | remote_shell
+    rsync -az -e "${SSH[*]}" ${RSYNC_PATH[@]+"${RSYNC_PATH[@]}"} "$SNAP/" "$HOST:$DIR/work/"
+  fi
+  JOB_ROOT="$DIR/work"; JOB_OUT="$DIR/evidence"; JOB_LOCK="$POOL_LOCK"
+fi
+POOL=""; [ "$USE_SSH" != 1 ] || POOL=ssh; [ "$SECONDARY" != 1 ] || POOL=secondary
+export JOB_ROOT JOB_OUT JOB_LOCK SOURCE_JSON POOL
+if [ -n "$JOB_SCRIPT" ]; then
+  # Kept outside $OUT: the evidence check refuses any file its manifest does not list.
+  JS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/offload-script.XXXXXXXX")"; cp "$JOB_SCRIPT" "$JS_DIR/job-script.sh"
+  if [ "$LOCAL" = 1 ]; then set -- bash "$JS_DIR/job-script.sh" "$@"; else set -- bash "$DIR/job-script.sh" "$@"; fi
+fi
+python3 - "$OFFLOAD_INTERNAL_STUB_JSON" "$OFFLOAD_INTERNAL_BASE_JSON" "$@" <<'PYCONFIG'
+import json, os, sys
+from pathlib import Path
+keys = {'id':'RUN_ID','root':'JOB_ROOT','out':'JOB_OUT','lock':'JOB_LOCK','install':'INSTALL','sourceCommit':'SOURCE_SHA'}
+c = {k:os.environ[v] for k,v in keys.items()}
+source = json.loads(os.environ.get('SOURCE_JSON') or '{}')
+c.update(sourceTree=source.get('sourceTree'), sourceDirty=source.get('sourceDirty'))
+# Present only when the option was used, so a default request is unchanged.
+for key, metadata in zip(('stub', 'base'), sys.argv[1:3]):
+    if metadata:
+        c[key] = json.loads(metadata)
+c['identity'] = {k:os.environ[v] for k,v in {'label':'LABEL','owner':'OWNER','sessionId':'SESSION_ID','project':'REPO','machine':'MACHINE'}.items()}
+c.update(command=sys.argv[3:], local=os.environ['LOCAL']=='1', exclusive=os.environ['EXCLUSIVE']=='1')
+if os.environ.get('POOL'):
+    c['pool'] = os.environ['POOL']
+Path(os.environ['OUT'], 'request.json').write_text(json.dumps(c, indent=2)+'\n')
+PYCONFIG
+if [ "$LOCAL" = 1 ]; then
+  # A signal to this wrapper alone used to leave offload-job.py behind: TERM/HUP killed
+  # bash and orphaned the runner (queued it kept the admission gate, running it kept
+  # the slot and its command), and INT waited out the whole job. So the runner runs
+  # in the background and any of the three reaches it as TERM, which it handles by
+  # killing its own command group and releasing its locks; TERM rather than the
+  # signal received, because a background job starts with INT ignored. Only this
+  # wrapper's runner is signalled.
+  python3 "$SCRIPT_DIR/offload-job.py" "$OUT/request.json" <&0 &
+  JOB_PID=$!
+  CANCEL=""
+  cancel() { [ -n "$CANCEL" ] || { CANCEL="$1"; echo "offload: cancelling $RUN_ID" >&2; kill -TERM "$JOB_PID" 2>/dev/null || true; }; }
+  trap 'cancel 130' INT; trap 'cancel 143' TERM; trap 'cancel 129' HUP
+  while :; do
+    wait "$JOB_PID" && RC=0 || RC=$?
+    kill -0 "$JOB_PID" 2>/dev/null || break
+  done
+  [ -z "$CANCEL" ] || RC="$CANCEL"
+else
+  SHIP=("$OUT/request.json"); [ -z "$JOB_SCRIPT" ] || SHIP+=("$JS_DIR/job-script.sh")
+  rsync -az -e "${SSH[*]}" ${RSYNC_PATH[@]+"${RSYNC_PATH[@]}"} "${SHIP[@]}" "$SCRIPT_DIR/offload-job.py" "$SCRIPT_DIR/offload-evidence.py" "$HOST:$DIR/"
+  if [ "$USE_SSH" = 1 ]; then
+    # POSIX jobs run at lower priority by default.
+    LAUNCH="nice -n $OFFLOAD_SSH_NICE python3"
+    PATH_LINE='export PATH="$HOME/.bun/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"'
+  else
+    LAUNCH=python3
+    PATH_LINE='export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"; [ ! -f "$HOME/.nvm/nvm.sh" ] || . "$HOME/.nvm/nvm.sh"'
+  fi
+  {
+    echo "$PATH_LINE"
+    echo "$LAUNCH $(q "$DIR/offload-job.py") $(q "$DIR/request.json")"
+  } | remote_shell && RC=0 || RC=$?
+  # Receipt is written only after the entire sealed tree has been recovered and hashed.
+  RECOVER=(python3 "$SCRIPT_DIR/offload-evidence.py" recover --out "$OUT" --host "$HOST" --run "$DIR" --transport "$TRANSPORT")
+  [ "${OFFLOAD_KEEP_WORK:-0}" != 1 ] || RECOVER+=(--keep-work)
+  "${RECOVER[@]}" >&2 || { [ "$RC" -ne 0 ] || RC=1; }
+  echo "offload: remote evidence at $DIR/evidence (OFFLOAD_KEEP_WORK=1 retains work)" >&2
+  prune_remote "$HOME_R" "$JOB_LOCK" --keep-id "$RUN_ID" || echo "offload: remote prune failed; job result unchanged" >&2
+fi
+python3 - "$OUT/result.json" "$RUN_ID" <<'PYRESULT' || { [ "$RC" -ne 0 ] || RC=1; }
+import json, sys
+from pathlib import Path
+try:
+    result = json.loads(Path(sys.argv[1]).read_text())
+    assert result['id'] == sys.argv[2] and result['status'] == 'passed' and result['exitCode'] == 0
+except (OSError, ValueError, KeyError, AssertionError):
+    print('offload: no matching successful completion record', file=sys.stderr)
+    sys.exit(1)
+PYRESULT
+[ -z "${JS_DIR:-}" ] || rm -rf "$JS_DIR"
+echo "offload: $(python3 "$SCRIPT_DIR/offload-evidence.py" describe-source --result "$OUT/result.json" 2>/dev/null || echo 'source unverified')" >&2
+echo "offload: exit $RC; evidence $OUT" >&2
+prune_local --keep-id "$RUN_ID" || echo "offload: prune failed; job result unchanged" >&2
+exit "$RC"
