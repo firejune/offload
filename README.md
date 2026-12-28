@@ -125,4 +125,7 @@ python3 /path/to/offload/scripts/offload-evidence.py archive \
   --out /path/to/run --destination /path/to/run.tar.gz --apply
 ```
 
+See the [contribution guide](CONTRIBUTING.md) for reporting bugs, submitting
+changes, and running tests.
+
 Offload is available under the [MIT License](LICENSE).
